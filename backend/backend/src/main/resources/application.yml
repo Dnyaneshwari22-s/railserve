@@ -1,0 +1,16 @@
+spring:
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/railserve}
+    username: ${DB_USER:railserve}
+    password: ${DB_PASSWORD:railserve}
+  jpa:
+    open-in-view: false
+    hibernate.ddl-auto: validate
+server.port: ${PORT:8080}
+railserve:
+  jwt-secret: ${JWT_SECRET:change-me-change-me-change-me-change-me-32b}
+  jwt-ttl-minutes: 120
+  otp-ttl-minutes: 10
+  service-minutes: 60
+  cors-origin: ${CORS_ORIGIN:http://localhost:5173}
+  seed-password: ${SEED_PASSWORD:Password@123}

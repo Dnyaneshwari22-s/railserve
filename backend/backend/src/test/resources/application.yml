@@ -1,0 +1,12 @@
+spring:
+  datasource:
+    url: jdbc:h2:mem:rs;MODE=PostgreSQL;DB_CLOSE_DELAY=-1
+    username: sa
+    password: ""
+railserve:
+  jwt-secret: test-secret-test-secret-test-secret-32bytes
+  jwt-ttl-minutes: 60
+  otp-ttl-minutes: 10
+  service-minutes: 60
+  cors-origin: http://localhost:5173
+  seed-password: Password@123
