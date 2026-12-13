@@ -10,11 +10,12 @@ const KITCHEN_STEPS = ['PLACED', 'ACCEPTED', 'PREPARING'], STATION_STEPS = ['DIS
 function NewOrder({ onDone }) {
   const [type, setType] = useState('FOOD'), [products, setProducts] = useState([]), [cart, setCart] = useState({});
   const [stations] = useStations(), [station, setStation] = useState(1), [err, setErr] = useState('');
+  const [key, setKey] = useState(() => crypto.randomUUID()); // same key on retry, new key after success
   useEffect(() => { api.get('/api/products', { params: { type } }).then((r) => setProducts(r.data)); setCart({}); }, [type]);
   const items = Object.entries(cart).filter(([, q]) => q > 0).map(([productId, qty]) => ({ productId: Number(productId), qty }));
   const total = items.reduce((s, i) => s + i.qty * products.find((p) => p.id === i.productId).price, 0);
   const place = async () => {
-    try { await api.post(`/api/${type.toLowerCase()}/orders`, { stationId: Number(station), items }); setCart({}); setErr(''); onDone(); } catch (e) { setErr(errMsg(e)); }
+    try { await api.post(`/api/${type.toLowerCase()}/orders`, { stationId: Number(station), items }, { headers: { 'Idempotency-Key': key } }); setKey(crypto.randomUUID()); setCart({}); setErr(''); onDone(); } catch (e) { setErr(errMsg(e)); }
   };
   return (
     <div className="card"><b>New order</b>
@@ -63,6 +64,7 @@ export default function Orders() {
         <button onClick={() => call(o, 'verify-otp', { otp: otp[o.id] })}>Deliver</button></span>);
     if (role === 'PASSENGER' && o.status === 'OUT_FOR_DELIVERY') out.push(
       <span key="o"><button onClick={() => act(async () => { const r = await api.post(`/api/orders/${o.id}/otp`); setShown((s) => ({ ...s, [o.id]: r.data.otp })); })}>Show OTP</button> {shown[o.id] && <b className="code">{shown[o.id]}</b>}</span>);
+    if (role !== 'SERVICE_PARTNER' && ['PLACED', 'ACCEPTED'].includes(o.status)) out.push(<button key="c" className="danger" onClick={() => call(o, 'cancel')}>Cancel</button>);
     out.push(<button key="h" onClick={() => setHist(o.id)}>History</button>);
     return out;
   };

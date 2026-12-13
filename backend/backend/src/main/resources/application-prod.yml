@@ -1,0 +1,5 @@
+# Production overrides (SPRING_PROFILES_ACTIVE=prod). Secrets still come only from environment variables.
+server:
+  shutdown: graceful                 # finish in-flight requests on SIGTERM (rolling deploys)
+  forward-headers-strategy: native   # real client IP behind the load balancer: ONLY enable behind a trusted proxy
+spring.lifecycle.timeout-per-shutdown-phase: 30s

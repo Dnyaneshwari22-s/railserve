@@ -11,7 +11,9 @@ import com.railserve.service.Support.*;
 import jakarta.persistence.criteria.Predicate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
@@ -19,6 +21,7 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.domain.Specification;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service @RequiredArgsConstructor
@@ -37,25 +40,20 @@ public class BookingService {
     }
 
     @Transactional
-    public Booking create(Long uid, BookingRequest r, String idemKey) {
-        String key = idemKey == null ? null : uid + ":" + idemKey;
-        if (key != null) { // duplicate request protection: same key returns the original booking
-            var existing = bookings.findByIdempotencyKey(key);
-            if (existing.isPresent()) return existing.get();
-        }
+    public Booking create(Long uid, BookingRequest r) {
         if (r.fromStationId().equals(r.toStationId())) throw bad("Boarding and destination station must differ");
         if (!stations.existsById(r.fromStationId()) || !stations.existsById(r.toStationId())) throw bad("Unknown station");
 
         var b = new Booking();
         b.setBookingCode("RS-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase());
-        b.setIdempotencyKey(key); b.setPassengerId(uid); b.setPnr(r.pnr()); b.setPassengerName(r.passengerName());
+        b.setPassengerId(uid); b.setPnr(r.pnr()); b.setPassengerName(r.passengerName());
         b.setTrainNumber(r.trainNumber()); b.setJourneyDate(r.journeyDate());
         b.setFromStationId(r.fromStationId()); b.setToStationId(r.toStationId());
         b.setLuggageQty(r.luggageQty()); b.setLuggageCategory(r.luggageCategory()); b.setWheelchair(r.wheelchair());
         b.setCharge(estimate(r.luggageQty(), r.luggageCategory(), r.wheelchair()));
         b.setServiceStart(r.journeyDate().atTime(r.serviceTime()));
         b.setServiceEnd(b.getServiceStart().plusMinutes(serviceMinutes));
-        b.setStatus(BookingStatus.PENDING); b.setCreatedAt(LocalDateTime.now());
+        b.setStatus(BookingStatus.PENDING); b.setPaymentStatus("PAID"); b.setCreatedAt(LocalDateTime.now());
         b = bookings.save(b);
         audit.log("BOOKING", b.getId(), null, "PENDING", uid, "created");
         return b;
@@ -91,13 +89,18 @@ public class BookingService {
         User u = lookup.user(uid);
         Long st = u.getRole() == Role.STATION_ADMIN ? u.getStationId() : stationId;
         if (st == null) throw bad("stationId is required");
-        return partners.findByStationIdAndTypeAndAvailableTrue(st, "COOLIE").stream()
-            .map(p -> new PartnerDto(p.getId(), p.getName(), p.getStationId(), p.getType(),
-                bookings.existsByPartnerIdAndStatusIn(p.getId(), BookingStatus.ACTIVE))).toList();
+        List<Partner> ps = partners.findByStationIdAndTypeAndAvailableTrue(st, "COOLIE");
+        if (ps.isEmpty()) return List.of();
+        Set<Long> busy = new HashSet<>(bookings.busyPartnerIds(ps.stream().map(Partner::getId).toList(), BookingStatus.ACTIVE)); // 1 query, not 1 per partner
+        return ps.stream().map(p -> new PartnerDto(p.getId(), p.getName(), p.getStationId(), p.getType(), busy.contains(p.getId()))).toList();
     }
 
-    /** Assign (first time) or reassign. The partner row is locked so allocations for one partner are serialised. */
-    @Transactional
+    /**
+     * Assign (first time) or reassign. The partner row is locked so allocations for one partner are serialised.
+     * READ_COMMITTED so the overlap query, run after the lock is granted, sees the other transaction's committed booking
+     * (MySQL's default REPEATABLE READ would keep serving the older snapshot).
+     */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public Booking assign(Long id, Long partnerId, Long uid, boolean reassign) {
         User actor = lookup.user(uid);
         Booking b = load(id, actor);
@@ -156,6 +159,7 @@ public class BookingService {
         if (!b.getStatus().can(to)) throw conflict("Invalid transition " + b.getStatus() + " -> " + to);
         audit.log("BOOKING", b.getId(), b.getStatus().name(), to.name(), actor, note);
         b.setStatus(to);
+        if (to == BookingStatus.CANCELLED) b.setPaymentStatus("REFUNDED"); // booking and payment record change together
     }
 
     /** Loads a booking and enforces per-role ownership rules. */

@@ -16,11 +16,11 @@ public class DataSeeder implements CommandLineRunner {
     private final StationRepository stations;
     private final PartnerRepository partners;
     private final PasswordEncoder enc;
-    @Value("${railserve.seed-password}") private String password;
+    @Value("${railserve.seed-password:}") private String password;
 
     @Override
     public void run(String... args) {
-        if (users.count() > 0) return;
+        if (password.isBlank() || users.count() > 0) return; // no SEED_PASSWORD configured => no demo accounts
         Long ndls = stations.findByCode("NDLS").orElseThrow().getId();
         Long bct = stations.findByCode("BCT").orElseThrow().getId();
         user("Super Admin", "super@railserve.test", Role.SUPER_ADMIN, null);

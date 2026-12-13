@@ -30,11 +30,16 @@ public final class Controllers {
         public AuthResponse register(@Valid @RequestBody RegisterRequest r) { return auth.register(r); }
         @PostMapping("/login")
         public AuthResponse login(@Valid @RequestBody LoginRequest r) { return auth.login(r); }
+        @PostMapping("/refresh")
+        public AuthResponse refresh(@Valid @RequestBody RefreshRequest r) { return auth.refresh(r.refreshToken()); }
+        @PostMapping("/logout") @ResponseStatus(HttpStatus.NO_CONTENT)
+        public void logout(@AuthenticationPrincipal Long uid) { auth.logout(uid); }
     }
 
     @RestController @RequestMapping("/api/bookings") @RequiredArgsConstructor
     public static class BookingController {
         private final BookingService svc;
+        private final IdempotencyService idem;
 
         @GetMapping("/estimate")
         public long estimate(@RequestParam int qty, @RequestParam LuggageCategory category, @RequestParam(defaultValue = "false") boolean wheelchair) {
@@ -44,7 +49,7 @@ public final class Controllers {
         @PostMapping @PreAuthorize("hasRole('PASSENGER')") @ResponseStatus(HttpStatus.CREATED)
         public BookingDto create(@AuthenticationPrincipal Long uid, @Valid @RequestBody BookingRequest r,
                                  @RequestHeader(value = "Idempotency-Key", required = false) String key) {
-            return BookingDto.of(svc.create(uid, r, key));
+            return idem.execute(uid, "POST /api/bookings", key, r, BookingDto.class, () -> BookingDto.of(svc.create(uid, r)));
         }
 
         @GetMapping @PreAuthorize("hasAnyRole('PASSENGER','STATION_ADMIN','SUPER_ADMIN','SERVICE_PARTNER')")
@@ -83,23 +88,25 @@ public final class Controllers {
     public static class LookupController {
         private final BookingService bookings;
         private final StationRepository stations;
-        private final ProductRepository products;
+        private final CatalogService catalog;
 
         @GetMapping("/api/partners/available") @PreAuthorize(ADMINS)
         public List<PartnerDto> partners(@AuthenticationPrincipal Long uid, @RequestParam(required = false) Long stationId) { return bookings.availablePartners(uid, stationId); }
         @GetMapping("/api/stations") public List<Station> stations() { return stations.findAll(); }
-        @GetMapping("/api/products") public List<Product> products(@RequestParam(required = false) OrderType type) { return type == null ? products.findAll() : products.findByType(type); }
+        @GetMapping("/api/products") public List<Product> products(@RequestParam(required = false) OrderType type) { return catalog.list(type); }
     }
 
     @RestController @RequiredArgsConstructor
     public static class OrderController {
         private final OrderService svc;
-        private final PartnerRepository partners;
+        private final IdempotencyService idem;
 
         @PostMapping("/api/food/orders") @PreAuthorize("hasRole('PASSENGER')") @ResponseStatus(HttpStatus.CREATED)
-        public OrderDto food(@AuthenticationPrincipal Long uid, @Valid @RequestBody OrderRequest r) { return svc.create(uid, OrderType.FOOD, r); }
+        public OrderDto food(@AuthenticationPrincipal Long uid, @Valid @RequestBody OrderRequest r, @RequestHeader(value = "Idempotency-Key", required = false) String key) {
+            return idem.execute(uid, "POST /api/food/orders", key, r, OrderDto.class, () -> svc.create(uid, OrderType.FOOD, r)); }
         @PostMapping("/api/grocery/orders") @PreAuthorize("hasRole('PASSENGER')") @ResponseStatus(HttpStatus.CREATED)
-        public OrderDto grocery(@AuthenticationPrincipal Long uid, @Valid @RequestBody OrderRequest r) { return svc.create(uid, OrderType.GROCERY, r); }
+        public OrderDto grocery(@AuthenticationPrincipal Long uid, @Valid @RequestBody OrderRequest r, @RequestHeader(value = "Idempotency-Key", required = false) String key) {
+            return idem.execute(uid, "POST /api/grocery/orders", key, r, OrderDto.class, () -> svc.create(uid, OrderType.GROCERY, r)); }
 
         @GetMapping("/api/orders")
         public Page<OrderDto> list(@AuthenticationPrincipal Long uid, @RequestParam(required = false) OrderType type, @RequestParam(required = false) OrderStatus status,
@@ -114,7 +121,9 @@ public final class Controllers {
         @PostMapping("/api/orders/{id}/assign") @PreAuthorize(ADMINS)
         public OrderDto assign(@AuthenticationPrincipal Long uid, @PathVariable Long id, @Valid @RequestBody AssignRequest r) { return svc.assign(id, r.partnerId(), uid); }
         @GetMapping("/api/partners/delivery") @PreAuthorize(ADMINS)
-        public List<Partner> deliveryPartners(@RequestParam Long stationId) { return partners.findByStationIdAndTypeAndAvailableTrue(stationId, "DELIVERY"); }
+        public List<Partner> deliveryPartners(@AuthenticationPrincipal Long uid, @RequestParam(required = false) Long stationId) { return svc.deliveryPartners(uid, stationId); }
+        @PostMapping("/api/orders/{id}/cancel") @PreAuthorize("hasAnyRole('PASSENGER','KITCHEN_OR_STORE_ADMIN','STATION_ADMIN','SUPER_ADMIN')")
+        public OrderDto cancel(@AuthenticationPrincipal Long uid, @PathVariable Long id) { return svc.cancel(id, uid); }
         @PostMapping("/api/orders/{id}/otp") @PreAuthorize("hasRole('PASSENGER')")
         public OtpResponse otp(@AuthenticationPrincipal Long uid, @PathVariable Long id) { return svc.issueOtp(id, uid); }
         @PostMapping("/api/orders/{id}/verify-otp") @PreAuthorize("hasRole('SERVICE_PARTNER')")

@@ -1,6 +1,7 @@
 package com.railserve.security;
 
 import com.railserve.entity.Entities.User;
+import com.railserve.repository.Repositories.UserRepository;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.JwtException;
 import io.jsonwebtoken.Jwts;
@@ -44,11 +45,12 @@ public class SecurityConfig {
         private final SecretKey key;
         private final long ttlMinutes;
         public JwtService(@Value("${railserve.jwt-secret}") String secret, @Value("${railserve.jwt-ttl-minutes}") long ttl) {
+            if (secret.getBytes(StandardCharsets.UTF_8).length < 32) throw new IllegalStateException("JWT_SECRET must be set (32+ characters)");
             this.key = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
             this.ttlMinutes = ttl;
         }
         public String create(User u) {
-            return Jwts.builder().subject(String.valueOf(u.getId())).claim("role", u.getRole().name())
+            return Jwts.builder().subject(String.valueOf(u.getId())).claim("role", u.getRole().name()).claim("tv", u.getTokenVersion())
                 .expiration(new Date(System.currentTimeMillis() + ttlMinutes * 60_000)).signWith(key).compact();
         }
         public Claims parse(String token) { return Jwts.parser().verifyWith(key).build().parseSignedClaims(token).getPayload(); }
@@ -57,7 +59,8 @@ public class SecurityConfig {
     @Component
     public static class JwtFilter extends OncePerRequestFilter {
         private final JwtService jwt;
-        public JwtFilter(JwtService jwt) { this.jwt = jwt; }
+        private final UserRepository users;
+        public JwtFilter(JwtService jwt, UserRepository users) { this.jwt = jwt; this.users = users; }
 
         @Override
         protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain)
@@ -66,9 +69,13 @@ public class SecurityConfig {
             if (h != null && h.startsWith("Bearer ")) {
                 try {
                     Claims c = jwt.parse(h.substring(7));
-                    var auth = new UsernamePasswordAuthenticationToken(Long.valueOf(c.getSubject()), null,
-                        List.of(new SimpleGrantedAuthority("ROLE_" + c.get("role", String.class))));
-                    SecurityContextHolder.getContext().setAuthentication(auth);
+                    Long uid = Long.valueOf(c.getSubject());
+                    // valid only while the token version matches the user's current one (logout / replay bumps it)
+                    if (users.tokenVersion(uid).filter(v -> v.equals(c.get("tv", Integer.class))).isPresent()) {
+                        var auth = new UsernamePasswordAuthenticationToken(uid, null,
+                            List.of(new SimpleGrantedAuthority("ROLE_" + c.get("role", String.class))));
+                        SecurityContextHolder.getContext().setAuthentication(auth);
+                    }
                 } catch (JwtException | IllegalArgumentException ignored) { /* invalid token => anonymous => 401 */ }
             }
             chain.doFilter(req, res);
@@ -78,17 +85,20 @@ public class SecurityConfig {
     @Bean PasswordEncoder passwordEncoder() { return new BCryptPasswordEncoder(); }
 
     @Bean
-    SecurityFilterChain chain(HttpSecurity http, JwtFilter filter) throws Exception {
+    SecurityFilterChain chain(HttpSecurity http, JwtFilter filter, RateLimitFilter limiter) throws Exception {
         return http.csrf(c -> c.disable()).cors(Customizer.withDefaults())
             .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
             .exceptionHandling(e -> e.authenticationEntryPoint(new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED)))
-            .authorizeHttpRequests(a -> a.requestMatchers("/api/auth/**", "/v3/api-docs/**", "/swagger-ui/**", "/swagger-ui.html").permitAll()
+            .authorizeHttpRequests(a -> a.requestMatchers("/api/auth/register", "/api/auth/login", "/api/auth/refresh", "/v3/api-docs/**", "/swagger-ui/**", "/swagger-ui.html",
+                    "/actuator/health/**", "/actuator/info").permitAll()
+                .requestMatchers("/actuator/**").hasRole("SUPER_ADMIN")
                 .anyRequest().authenticated())
-            .addFilterBefore(filter, UsernamePasswordAuthenticationFilter.class).build();
+            .addFilterBefore(filter, UsernamePasswordAuthenticationFilter.class)
+            .addFilterBefore(limiter, JwtFilter.class).build();
     }
 
     @Bean
-    CorsConfigurationSource cors(@Value("${railserve.cors-origin}") String origin) {
+    CorsConfigurationSource corsConfigurationSource(@Value("${railserve.cors-origin}") String origin) {
         var c = new CorsConfiguration();
         c.setAllowedOrigins(List.of(origin)); c.setAllowedMethods(List.of("*")); c.setAllowedHeaders(List.of("*"));
         var src = new UrlBasedCorsConfigurationSource();

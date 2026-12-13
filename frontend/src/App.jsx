@@ -1,5 +1,5 @@
-import { Navigate, NavLink, Route, Routes, useNavigate } from 'react-router-dom';
-import { getUser } from './api';
+import { Navigate, NavLink, Route, Routes } from 'react-router-dom';
+import { api, getUser } from './api';
 import Login from './pages/Login';
 import Dashboard from './pages/Dashboard';
 import Bookings from './pages/Bookings';
@@ -17,10 +17,9 @@ const PAGES = {
 
 export default function App() {
   const user = getUser();
-  const nav = useNavigate();
   if (!user) return <Routes><Route path="*" element={<Login />} /></Routes>;
   const mine = Object.entries(PAGES).filter(([, [, roles]]) => roles.includes(user.role));
-  const logout = () => { localStorage.removeItem('user'); nav('/login'); location.reload(); };
+  const logout = async () => { try { await api.post('/api/auth/logout'); } catch { /* ignore */ } localStorage.removeItem('user'); location.href = '/login'; };
   return (
     <>
       <header>

@@ -1,16 +1,36 @@
+# No secrets or credentials have defaults here: the app refuses to start unless they are provided
+# through environment variables (see .env.example). For local development use the "dev" profile.
 spring:
   datasource:
-    url: ${DB_URL:jdbc:postgresql://localhost:5432/railserve}
-    username: ${DB_USER:railserve}
-    password: ${DB_PASSWORD:railserve}
+    url: ${DB_URL:jdbc:mysql://localhost:3306/railserve?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true}
+    username: ${DB_USER}
+    password: ${DB_PASSWORD}
   jpa:
     open-in-view: false
-    hibernate.ddl-auto: validate
+    hibernate.ddl-auto: none   # schema is owned by Flyway
+  datasource.hikari:
+    maximum-pool-size: ${DB_POOL_SIZE:20}   # allocation holds a connection while waiting for a row lock, so this also caps concurrent lock waiters
+    minimum-idle: 5
+    connection-timeout: 5000                # fail fast (HTTP 503) instead of queueing requests forever
+    max-lifetime: 1500000                   # 25 min, below MySQL wait_timeout
+    leak-detection-threshold: 20000
+  flyway:
+    validate-on-migrate: true               # refuse to start if an applied migration was edited
+    baseline-on-migrate: false
+    clean-disabled: true
+management:
+  endpoints.web.exposure.include: health,info,prometheus
+  endpoint.health.probes.enabled: true      # /actuator/health/liveness and /readiness
+  endpoint.health.show-details: never
 server.port: ${PORT:8080}
 railserve:
-  jwt-secret: ${JWT_SECRET:change-me-change-me-change-me-change-me-32b}
-  jwt-ttl-minutes: 120
+  jwt-secret: ${JWT_SECRET}            # 32+ characters, required
+  jwt-ttl-minutes: 15                  # short-lived access token; the refresh token renews it
+  refresh-ttl-days: 7
+  max-failed-logins: 5
+  lockout-minutes: 15
+  rate-limit-per-minute: 30
   otp-ttl-minutes: 10
   service-minutes: 60
   cors-origin: ${CORS_ORIGIN:http://localhost:5173}
-  seed-password: ${SEED_PASSWORD:Password@123}
+  seed-password: ${SEED_PASSWORD:}     # empty = do not create demo accounts

@@ -11,11 +11,14 @@ import com.railserve.service.Support.*;
 import jakarta.persistence.criteria.Predicate;
 import java.time.LocalDateTime;
 import java.util.*;
+import java.util.stream.Collectors;
 import lombok.RequiredArgsConstructor;
+import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.domain.Specification;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 /** Food and grocery share one lifecycle engine; the order type only changes a few rules. */
@@ -37,12 +40,13 @@ public class OrderService {
     private final AuditService audit;
     private final OtpService otps;
 
+    @CacheEvict(cacheNames = "products", allEntries = true) // stock changed: drop the cached catalogue
     @Transactional
     public OrderDto create(Long uid, OrderType type, OrderRequest r) {
         if (!stations.existsById(r.stationId())) throw bad("Unknown station");
         var o = new Order();
         o.setType(type); o.setCustomerId(uid); o.setStationId(r.stationId());
-        o.setStatus(OrderStatus.PLACED); o.setCreatedAt(LocalDateTime.now());
+        o.setStatus(OrderStatus.PLACED); o.setPaymentStatus("PAID"); o.setCreatedAt(LocalDateTime.now());
         o = orders.save(o);
         long total = 0;
         List<OrderItem> saved = new ArrayList<>();
@@ -73,7 +77,12 @@ public class OrderService {
             if (partnerId != null) p.add(cb.equal(r.get("partnerId"), partnerId));
             return cb.and(p.toArray(new Predicate[0]));
         };
-        return orders.findAll(spec, pg).map(o -> OrderDto.of(o, items.findByOrderId(o.getId())));
+        Page<Order> page = orders.findAll(spec, pg);
+        if (page.isEmpty()) return page.map(o -> OrderDto.of(o, List.of()));
+        // one query for the items of the whole page (was one query per order: the classic N+1)
+        Map<Long, List<OrderItem>> byOrder = items.findByOrderIdIn(page.getContent().stream().map(Order::getId).toList())
+            .stream().collect(Collectors.groupingBy(OrderItem::getOrderId));
+        return page.map(o -> OrderDto.of(o, byOrder.getOrDefault(o.getId(), List.of())));
     }
 
     @Transactional(readOnly = true)
@@ -88,6 +97,7 @@ public class OrderService {
         return history.findByEntityTypeAndEntityIdOrderByIdAsc("ORDER", id);
     }
 
+    @CacheEvict(cacheNames = "products", allEntries = true) // stock changed: drop the cached catalogue
     @Transactional
     public OrderDto updateStatus(Long id, OrderStatus to, Long uid) {
         User u = lookup.user(uid);
@@ -101,13 +111,35 @@ public class OrderService {
         return OrderDto.of(o, items.findByOrderId(id));
     }
 
+    /** Station admins are pinned to their own station: the requested stationId is ignored for them. */
+    @Transactional(readOnly = true)
+    public List<Partner> deliveryPartners(Long uid, Long stationId) {
+        User u = lookup.user(uid);
+        Long st = u.getRole() == Role.STATION_ADMIN ? u.getStationId() : stationId;
+        if (st == null) throw bad("stationId is required");
+        return partners.findByStationIdAndTypeAndAvailableTrue(st, "DELIVERY");
+    }
+
+    /** Repeated or concurrent cancels are safe: the second one fails the transition check (or the @Version check) and restores nothing. */
+    @CacheEvict(cacheNames = "products", allEntries = true) // stock changed: drop the cached catalogue
     @Transactional
+    public OrderDto cancel(Long id, Long uid) {
+        Order o = load(id, lookup.user(uid));
+        move(o, OrderStatus.CANCELLED, uid);
+        return OrderDto.of(o, items.findByOrderId(id));
+    }
+
+    /** Same pattern as coolie allocation: lock the partner row, then allow only one active delivery per partner. */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public OrderDto assign(Long id, Long partnerId, Long uid) {
         Order o = load(id, lookup.user(uid));
         if (o.getStatus() != OrderStatus.RECEIVED_AT_STATION) throw conflict("Order must be RECEIVED_AT_STATION to assign a partner");
-        Partner p = partners.findById(partnerId).orElseThrow(() -> notFound("Partner not found"));
+        if (o.getPartnerId() != null) throw conflict("Order already has a delivery partner");
+        Partner p = partners.lockById(partnerId).orElseThrow(() -> notFound("Partner not found"));
         if (!p.isAvailable() || !"DELIVERY".equals(p.getType()) || !p.getStationId().equals(o.getStationId()))
             throw bad("Partner is not an available delivery partner at this station");
+        if (orders.existsByPartnerIdAndStatusIn(p.getId(), List.of(OrderStatus.RECEIVED_AT_STATION, OrderStatus.OUT_FOR_DELIVERY)))
+            throw conflict("Delivery partner already has an active delivery");
         o.setPartnerId(p.getId());
         audit.log("ORDER", id, o.getStatus().name(), o.getStatus().name(), uid, "delivery partner " + partnerId + " assigned");
         return OrderDto.of(o, items.findByOrderId(id));
@@ -135,6 +167,10 @@ public class OrderService {
         if (!o.getStatus().can(to)) throw conflict("Invalid transition " + o.getStatus() + " -> " + to);
         audit.log("ORDER", o.getId(), o.getStatus().name(), to.name(), actor, null);
         o.setStatus(to);
+        if (to == OrderStatus.CANCELLED) { // stock, order and payment record change in the same transaction
+            for (OrderItem i : items.findByOrderId(o.getId())) products.incrementStock(i.getProductId(), i.getQty());
+            o.setPaymentStatus("REFUNDED");
+        }
     }
 
     private Order load(Long id, User u) {

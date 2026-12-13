@@ -1,0 +1,8 @@
+# LOCAL DEVELOPMENT ONLY. Activate with: SPRING_PROFILES_ACTIVE=dev (or -Dspring.profiles.active=dev).
+# Never use these values in a deployed environment.
+spring.datasource:
+  username: root
+  password: root
+railserve:
+  jwt-secret: dev-only-secret-dev-only-secret-dev-only-0123
+  seed-password: Password@123
